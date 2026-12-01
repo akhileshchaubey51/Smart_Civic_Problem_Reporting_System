@@ -15,13 +15,13 @@ class NotificationTestCase(unittest.TestCase):
     def setUp(self):
         self.app = create_app()
         self.client = self.app.test_client()
-        self.student = query_db("SELECT * FROM dbo.Users WHERE Role = 'Student'", one=True)
-        self.admin = query_db("SELECT * FROM dbo.Users WHERE Role = 'Admin'", one=True)
+        self.student = query_db("SELECT * FROM Users WHERE Role = 'Student' LIMIT 1", one=True)
+        self.admin = query_db("SELECT * FROM Users WHERE Role = 'Admin' LIMIT 1", one=True)
         self.student_token = generate_token(self.student)
         self.admin_token = generate_token(self.admin)
 
     def test_01_grievance_creates_system_notification_and_dispatches_email(self):
-        cat = query_db("SELECT TOP 1 CategoryID, CategoryName, SLA_Hours FROM dbo.Categories", one=True)
+        cat = query_db("SELECT CategoryID, CategoryName, SLA_Hours FROM Categories LIMIT 1", one=True)
         
         res = self.client.post('/api/complaints/create', headers={
             'Authorization': f'Bearer {self.student_token}'
@@ -30,14 +30,15 @@ class NotificationTestCase(unittest.TestCase):
             'category_id': cat['CategoryID'],
             'location': 'Library Block A, Reading Hall 2',
             'priority': 'High',
-            'description': 'Automated unit test testing end-to-end notification generation and email alert.'
+            'description': 'Automated unit test testing end-to-end notification generation and email alert.',
+            'image_url': '/images/campus.webp'
         })
 
         self.assertEqual(res.status_code, 201)
         complaint_id = res.get_json()['complaint_id']
 
-        # Verify record in dbo.Notifications
-        notif = query_db("SELECT * FROM dbo.Notifications WHERE ComplaintID = ?", (complaint_id,), one=True)
+        # Verify record in Notifications
+        notif = query_db("SELECT * FROM Notifications WHERE ComplaintID = %s", (complaint_id,), one=True)
         self.assertIsNotNone(notif)
         self.assertEqual(notif['Priority'], 'High')
         self.assertEqual(bool(notif['IsRead']), False)

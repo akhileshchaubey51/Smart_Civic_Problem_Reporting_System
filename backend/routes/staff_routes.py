@@ -28,19 +28,19 @@ def get_staff_overview():
             SUM(CASE WHEN Status = 'Pending' THEN 1 ELSE 0 END) AS PendingTasks,
             SUM(CASE WHEN Status = 'In Progress' THEN 1 ELSE 0 END) AS InProgressTasks,
             SUM(CASE WHEN Status = 'Resolved' THEN 1 ELSE 0 END) AS ResolvedTasks
-        FROM dbo.Complaints
-        WHERE AssignedToUserID = ?
+        FROM Complaints
+        WHERE AssignedToUserID = %s
     """, (user_id,), one=True) or {'TotalAssigned': 0, 'PendingTasks': 0, 'InProgressTasks': 0, 'ResolvedTasks': 0}
 
     # 2. Total issues across all college departments
-    total_college = query_db("SELECT COUNT(*) AS Total FROM dbo.Complaints", one=True)
+    total_college = query_db("SELECT COUNT(*) AS Total FROM Complaints", one=True)
     college_issues_count = total_college['Total'] if total_college else 0
 
     # 3. Unread notifications for this staff member
     unread_res = query_db("""
         SELECT COUNT(*) AS UnreadCount 
-        FROM dbo.Notifications 
-        WHERE (UserID = ? OR UserID IS NULL) AND IsRead = 0
+        FROM Notifications 
+        WHERE (UserID = %s OR UserID IS NULL) AND IsRead = 0
     """, (user_id,), one=True)
     unread_count = unread_res['UnreadCount'] if unread_res else 0
 
@@ -72,11 +72,11 @@ def get_staff_my_tasks():
     user_id = request.current_user['user_id']
     status = (request.args.get('status') or '').strip()
 
-    where_clauses = ["c.AssignedToUserID = ?"]
+    where_clauses = ["c.AssignedToUserID = %s"]
     params = [user_id]
 
     if status and status.lower() != 'all':
-        where_clauses.append("c.Status = ?")
+        where_clauses.append("c.Status = %s")
         params.append(status)
 
     where_sql = " AND ".join(where_clauses)
@@ -90,10 +90,10 @@ def get_staff_my_tasks():
             cat.CategoryID, cat.CategoryName, cat.SLA_Hours,
             u.FullName AS StudentName, u.CollegeEmail AS StudentEmail, u.Department AS StudentDepartment, u.Phone AS StudentPhone,
             f.Rating AS FeedbackRating, f.Comments AS FeedbackComments
-        FROM dbo.Complaints c
-        INNER JOIN dbo.Categories cat ON c.CategoryID = cat.CategoryID
-        INNER JOIN dbo.Users u ON c.UserID = u.UserID
-        LEFT JOIN dbo.Feedback f ON c.ComplaintID = f.ComplaintID
+        FROM Complaints c
+        INNER JOIN Categories cat ON c.CategoryID = cat.CategoryID
+        INNER JOIN Users u ON c.UserID = u.UserID
+        LEFT JOIN Feedback f ON c.ComplaintID = f.ComplaintID
         WHERE {where_sql}
         ORDER BY 
             CASE c.Priority 
@@ -127,16 +127,16 @@ def get_staff_all_issues():
     params = []
 
     if search:
-        where_clauses.append("(c.Title LIKE ? OR c.Description LIKE ? OR c.Location LIKE ? OR c.DepartmentTag LIKE ? OR assigned_u.FullName LIKE ?)")
+        where_clauses.append("(c.Title LIKE %s OR c.Description LIKE %s OR c.Location LIKE %s OR c.DepartmentTag LIKE %s OR assigned_u.FullName LIKE %s)")
         wildcard = f"%{search}%"
         params.extend([wildcard, wildcard, wildcard, wildcard, wildcard])
 
     if status and status.lower() != 'all':
-        where_clauses.append("c.Status = ?")
+        where_clauses.append("c.Status = %s")
         params.append(status)
 
     if dept and dept.lower() != 'all':
-        where_clauses.append("(c.DepartmentTag LIKE ? OR assigned_u.Department LIKE ?)")
+        where_clauses.append("(c.DepartmentTag LIKE %s OR assigned_u.Department LIKE %s)")
         wildcard_dept = f"%{dept}%"
         params.extend([wildcard_dept, wildcard_dept])
 
@@ -151,10 +151,10 @@ def get_staff_all_issues():
             assigned_u.FullName AS AssignedToName, assigned_u.CollegeEmail AS AssignedToEmail, assigned_u.Department AS AssignedToDepartment,
             cat.CategoryID, cat.CategoryName, cat.SLA_Hours,
             u.FullName AS StudentName, u.CollegeEmail AS StudentEmail, u.Department AS StudentDepartment
-        FROM dbo.Complaints c
-        INNER JOIN dbo.Categories cat ON c.CategoryID = cat.CategoryID
-        INNER JOIN dbo.Users u ON c.UserID = u.UserID
-        LEFT JOIN dbo.Users assigned_u ON c.AssignedToUserID = assigned_u.UserID
+        FROM Complaints c
+        INNER JOIN Categories cat ON c.CategoryID = cat.CategoryID
+        INNER JOIN Users u ON c.UserID = u.UserID
+        LEFT JOIN Users assigned_u ON c.AssignedToUserID = assigned_u.UserID
         WHERE {where_sql}
         ORDER BY c.CreatedAt DESC
     """, params)
@@ -189,8 +189,8 @@ def staff_update_task(complaint_id):
 
     complaint = query_db("""
         SELECT ComplaintID, Status, AssignedToUserID, DepartmentTag, Title
-        FROM dbo.Complaints 
-        WHERE ComplaintID = ?
+        FROM Complaints 
+        WHERE ComplaintID = %s
     """, (complaint_id,), one=True)
 
     if not complaint:
@@ -202,18 +202,18 @@ def staff_update_task(complaint_id):
 
     prev_status = complaint['Status']
     tag_info = f" [{complaint.get('DepartmentTag')}]" if complaint.get('DepartmentTag') else ""
-    full_remarks = f"{remarks} — [Action by Staff In-Charge: {user_name} ({user_dept}){tag_info}]"
+    full_remarks = f"{remarks} — [Action by Staff In-Charge: {user_name} ({user_dept}){tag_info}]"[:500]
 
     try:
         execute_transaction([
             (
-                "UPDATE dbo.Complaints SET Status = ?, UpdatedAt = SYSUTCDATETIME() WHERE ComplaintID = ?",
+                "UPDATE Complaints SET Status = %s, UpdatedAt = CURRENT_TIMESTAMP() WHERE ComplaintID = %s",
                 (new_status, complaint_id)
             ),
             (
                 """
-                INSERT INTO dbo.ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
+                VALUES (%s, %s, %s, %s, %s)
                 """,
                 (complaint_id, user_id, prev_status, new_status, full_remarks)
             )
@@ -240,18 +240,19 @@ def get_staff_notifications():
 
     unread_res = query_db("""
         SELECT COUNT(*) AS UnreadCount 
-        FROM dbo.Notifications 
-        WHERE (UserID = ? OR UserID IS NULL) AND IsRead = 0
+        FROM Notifications 
+        WHERE (UserID = %s OR UserID IS NULL) AND IsRead = 0
     """, (user_id,), one=True)
     unread_count = unread_res['UnreadCount'] if unread_res else 0
 
     notifications = query_db("""
-        SELECT TOP 30 
+        SELECT 
             NotificationID, ComplaintID, Title, Message, Priority, 
             CategoryName, StudentName, IsRead, CreatedAt
-        FROM dbo.Notifications
-        WHERE (UserID = ? OR UserID IS NULL)
+        FROM Notifications
+        WHERE (UserID = %s OR UserID IS NULL)
         ORDER BY CreatedAt DESC
+        LIMIT 30
     """, (user_id,))
 
     return jsonify({
@@ -267,7 +268,7 @@ def mark_staff_notification_read(notification_id):
     Mark a single notification as read.
     """
     user_id = request.current_user['user_id']
-    execute_db("UPDATE dbo.Notifications SET IsRead = 1 WHERE NotificationID = ? AND (UserID = ? OR UserID IS NULL)", (notification_id, user_id))
+    execute_db("UPDATE Notifications SET IsRead = 1 WHERE NotificationID = %s AND (UserID = %s OR UserID IS NULL)", (notification_id, user_id))
     return jsonify({
         'success': True,
         'message': f'Notification #{notification_id} marked as read.'
@@ -280,7 +281,7 @@ def mark_all_staff_notifications_read():
     Mark all notifications for this staff member as read.
     """
     user_id = request.current_user['user_id']
-    execute_db("UPDATE dbo.Notifications SET IsRead = 1 WHERE (UserID = ? OR UserID IS NULL) AND IsRead = 0", (user_id,))
+    execute_db("UPDATE Notifications SET IsRead = 1 WHERE (UserID = %s OR UserID IS NULL) AND IsRead = 0", (user_id,))
     return jsonify({
         'success': True,
         'message': 'All notifications marked as read.'

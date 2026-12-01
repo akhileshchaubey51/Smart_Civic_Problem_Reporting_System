@@ -1,47 +1,50 @@
 """
-CampusCare Universal Database Module
-Supports Microsoft SQL Server (for local Windows development & Azure SQL)
-with automatic seamless SQLite fallback (for Render / Cloud deployments).
+CampusCare Database Module (MySQL 8.0+ via mysql-connector-python)
+Provides clean connection management, dictionary cursors, transaction handling,
+and safe SQLite fallback when DATABASE_ENGINE=sqlite (e.g., Render deployments).
 """
-import os
 import re
 import sqlite3
 import threading
-from datetime import datetime, timezone, date
-from decimal import Decimal
 from contextlib import contextmanager
-from werkzeug.security import generate_password_hash
-from backend.config import Config, BASE_DIR
+from datetime import date, datetime, timezone
+from decimal import Decimal
 
-_ENGINE = None  # 'mysql', 'mssql', or 'sqlite'
+import mysql.connector
+from mysql.connector import Error as MySQLError
+from werkzeug.security import generate_password_hash
+
+from backend.config import BASE_DIR, Config
+
+_ENGINE = None  # 'mysql' or 'sqlite'
 _INIT_LOCK = threading.RLock()
+_MYSQL_SCHEMA_VERIFIED = False
+_SQLITE_INITIALIZED = False
 SQLITE_DB_PATH = str(BASE_DIR / 'backend' / 'campuscare.db')
 
+
 def dict_row(cursor, row):
-    """Convert cursor row object or dict into a clean JSON-serializable dictionary."""
+    """Convert a cursor row (dict or tuple) into a clean JSON-serializable dictionary."""
     if row is None:
         return None
-    if isinstance(row, dict):
-        d = {}
-        for k, val in row.items():
-            if isinstance(val, (datetime, date)):
-                d[k] = val.isoformat()
-            elif isinstance(val, Decimal):
-                d[k] = float(val)
-            else:
-                d[k] = val
-        return d
-    d = {}
-    for idx, col in enumerate(cursor.description):
-        name = col[0]
-        val = row[idx]
+
+    def _serialize(val):
         if isinstance(val, (datetime, date)):
-            d[name] = val.isoformat()
-        elif isinstance(val, Decimal):
-            d[name] = float(val)
-        else:
-            d[name] = val
-    return d
+            return val.isoformat()
+        if isinstance(val, Decimal):
+            return float(val)
+        if isinstance(val, (bytes, bytearray)):
+            return val.decode('utf-8', errors='replace')
+        return val
+
+    if isinstance(row, dict):
+        return {k: _serialize(v) for k, v in row.items()}
+
+    return {
+        col[0]: _serialize(row[idx])
+        for idx, col in enumerate(cursor.description)
+    }
+
 
 def _datediff(unit, start, end):
     try:
@@ -61,7 +64,95 @@ def _datediff(unit, start, end):
     except Exception:
         return 0
 
-_SQLITE_INITIALIZED = False
+
+def get_mysql_connection(include_database=True):
+    """Create and return a new MySQL connection using Config settings from .env."""
+    return mysql.connector.connect(**Config.get_mysql_config(include_database=include_database))
+
+
+def _ensure_mysql_compatibility():
+    """
+    Safely verify that optional columns and helper tables used by API routes
+    exist in CampusCareDB without dropping any tables or altering seeded data.
+    """
+    global _MYSQL_SCHEMA_VERIFIED
+    if _MYSQL_SCHEMA_VERIFIED:
+        return
+
+    with _INIT_LOCK:
+        if _MYSQL_SCHEMA_VERIFIED:
+            return
+
+        conn = None
+        cursor = None
+        try:
+            conn = get_mysql_connection(include_database=True)
+            cursor = conn.cursor()
+
+            def _get_columns(table_name):
+                cursor.execute(
+                    """
+                    SELECT COLUMN_NAME
+                    FROM INFORMATION_SCHEMA.COLUMNS
+                    WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+                    """,
+                    (Config.DB_NAME, table_name),
+                )
+                return {row[0] for row in cursor.fetchall()}
+
+            complaint_cols = _get_columns('Complaints')
+            if complaint_cols:
+                alter_clauses = []
+                if 'Upvotes' not in complaint_cols:
+                    alter_clauses.append("ADD COLUMN Upvotes INT NOT NULL DEFAULT 0")
+                if 'Latitude' not in complaint_cols:
+                    alter_clauses.append("ADD COLUMN Latitude DOUBLE NULL")
+                if 'Longitude' not in complaint_cols:
+                    alter_clauses.append("ADD COLUMN Longitude DOUBLE NULL")
+                if 'AssignedToUserID' not in complaint_cols:
+                    alter_clauses.append("ADD COLUMN AssignedToUserID INT NULL")
+                if 'DepartmentTag' not in complaint_cols:
+                    alter_clauses.append("ADD COLUMN DepartmentTag VARCHAR(100) NULL")
+                if 'AssignedAt' not in complaint_cols:
+                    alter_clauses.append("ADD COLUMN AssignedAt DATETIME NULL")
+                if 'AssignedNotes' not in complaint_cols:
+                    alter_clauses.append("ADD COLUMN AssignedNotes VARCHAR(500) NULL")
+                if alter_clauses:
+                    cursor.execute(f"ALTER TABLE Complaints {', '.join(alter_clauses)}")
+
+            notif_cols = _get_columns('Notifications')
+            if notif_cols and 'UserID' not in notif_cols:
+                cursor.execute("ALTER TABLE Notifications ADD COLUMN UserID INT NULL")
+
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ComplaintUpvotes (
+                    UpvoteID INT NOT NULL AUTO_INCREMENT,
+                    ComplaintID INT NOT NULL,
+                    UserID INT NOT NULL,
+                    CreatedAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    CONSTRAINT PK_ComplaintUpvotes PRIMARY KEY (UpvoteID),
+                    CONSTRAINT UQ_ComplaintUpvotes_Complaint_User UNIQUE (ComplaintID, UserID),
+                    CONSTRAINT FK_ComplaintUpvotes_Complaints
+                        FOREIGN KEY (ComplaintID) REFERENCES Complaints(ComplaintID) ON DELETE CASCADE,
+                    CONSTRAINT FK_ComplaintUpvotes_Users
+                        FOREIGN KEY (UserID) REFERENCES Users(UserID) ON DELETE CASCADE
+                ) ENGINE = InnoDB
+                """
+            )
+
+            conn.commit()
+            _MYSQL_SCHEMA_VERIFIED = True
+        except MySQLError:
+            if conn and conn.is_connected():
+                conn.rollback()
+            raise
+        finally:
+            if cursor is not None:
+                cursor.close()
+            if conn is not None and conn.is_connected():
+                conn.close()
+
 
 def _ensure_sqlite_initialized():
     global _SQLITE_INITIALIZED
@@ -92,15 +183,6 @@ def _ensure_sqlite_initialized():
                 ProfileImage TEXT NULL,
                 CreatedAt TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now'))
             )""")
-
-            # Self-migration: ensure ProfileImage column exists on Users table
-            cur.execute("PRAGMA table_info(Users)")
-            existing_cols = [col[1] for col in cur.fetchall()]
-            if 'ProfileImage' not in existing_cols:
-                try:
-                    cur.execute("ALTER TABLE Users ADD COLUMN ProfileImage TEXT NULL")
-                except Exception:
-                    pass
 
             cur.execute("""
             CREATE TABLE IF NOT EXISTS Categories (
@@ -133,44 +215,6 @@ def _ensure_sqlite_initialized():
                 FOREIGN KEY (CategoryID) REFERENCES Categories(CategoryID),
                 FOREIGN KEY (AssignedToUserID) REFERENCES Users(UserID)
             )""")
-
-            cur.execute("PRAGMA table_info(Complaints)")
-            complaint_cols = [col[1] for col in cur.fetchall()]
-            if 'Upvotes' not in complaint_cols:
-                try:
-                    cur.execute("ALTER TABLE Complaints ADD COLUMN Upvotes INTEGER NOT NULL DEFAULT 0")
-                except Exception:
-                    pass
-            if 'Latitude' not in complaint_cols:
-                try:
-                    cur.execute("ALTER TABLE Complaints ADD COLUMN Latitude REAL NULL")
-                except Exception:
-                    pass
-            if 'Longitude' not in complaint_cols:
-                try:
-                    cur.execute("ALTER TABLE Complaints ADD COLUMN Longitude REAL NULL")
-                except Exception:
-                    pass
-            if 'AssignedToUserID' not in complaint_cols:
-                try:
-                    cur.execute("ALTER TABLE Complaints ADD COLUMN AssignedToUserID INTEGER NULL")
-                except Exception:
-                    pass
-            if 'DepartmentTag' not in complaint_cols:
-                try:
-                    cur.execute("ALTER TABLE Complaints ADD COLUMN DepartmentTag TEXT NULL")
-                except Exception:
-                    pass
-            if 'AssignedAt' not in complaint_cols:
-                try:
-                    cur.execute("ALTER TABLE Complaints ADD COLUMN AssignedAt TEXT NULL")
-                except Exception:
-                    pass
-            if 'AssignedNotes' not in complaint_cols:
-                try:
-                    cur.execute("ALTER TABLE Complaints ADD COLUMN AssignedNotes TEXT NULL")
-                except Exception:
-                    pass
 
             cur.execute("""
             CREATE TABLE IF NOT EXISTS ComplaintTimeline (
@@ -213,14 +257,6 @@ def _ensure_sqlite_initialized():
                 FOREIGN KEY (UserID) REFERENCES Users(UserID)
             )""")
 
-            cur.execute("PRAGMA table_info(Notifications)")
-            notif_cols = [col[1] for col in cur.fetchall()]
-            if 'UserID' not in notif_cols:
-                try:
-                    cur.execute("ALTER TABLE Notifications ADD COLUMN UserID INTEGER NULL")
-                except Exception:
-                    pass
-
             cur.execute("""
             CREATE TABLE IF NOT EXISTS ComplaintUpvotes (
                 UpvoteID INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -232,40 +268,18 @@ def _ensure_sqlite_initialized():
                 FOREIGN KEY (UserID) REFERENCES Users(UserID) ON DELETE CASCADE
             )""")
 
-            # Seed default Users if empty
             cur.execute("SELECT COUNT(*) FROM Users")
             if cur.fetchone()[0] == 0:
                 cur.execute("""
                 INSERT INTO Users (FullName, CollegeEmail, PasswordHash, Role, Department, Course, Phone, ProfileImage)
-                VALUES 
-                ('Dr. Ramesh Sharma (Dean of Student Affairs)', 'admin@kiet.edu', ?, 'Admin', 'Campus Administration', 'Staff/Faculty', '9876543210', 'profile images/image2.jpg'),
-                ('KIET System Admin', 'admin1@kiet.edu', ?, 'Admin', 'Information Technology', 'Staff/Faculty', '9876543211', 'profile images/image2.jpg'),
-                ('Student Records Admin (Academic Office)', 'student.admin@kiet.edu', ?, 'Admin', 'Academic Affairs & Student Records', 'Staff/Faculty', '9876543299', 'profile images/image2.jpg'),
-                ('Aarav Patel', 'student@kiet.edu', ?, 'Student', 'Computer Science & Engineering', 'B.Tech', '9876543212', 'profile images/image1.jpg')
+                VALUES
+                ('Dean of Student Affairs', 'admin@kiet.edu', ?, 'Admin', 'Campus Administration', 'Staff/Faculty', '9876543210', 'profile images/image2.jpg'),
+                ('Arpit Tiwari', '2628mca0240@kiet.edu', ?, 'Student', 'Master of Computer Applications', 'MCA', '7852638748', 'profile images/image3.jpg')
                 """, (
-                    generate_password_hash('Admin@123'),
-                    generate_password_hash('Admin@123'),
                     generate_password_hash('Admin@123'),
                     generate_password_hash('Student@123')
                 ))
-            else:
-                cur.execute("""
-                    UPDATE Users
-                    SET ProfileImage = CASE 
-                        WHEN Role = 'Admin' THEN 'profile images/image2.jpg'
-                        ELSE 'profile images/image1.jpg'
-                    END
-                    WHERE ProfileImage IS NULL OR ProfileImage = '' OR ProfileImage LIKE 'https://images.unsplash.com%';
-                """)
-                # Ensure student.admin exists in SQLite
-                cur.execute("SELECT 1 FROM Users WHERE CollegeEmail = 'student.admin@kiet.edu'")
-                if not cur.fetchone():
-                    cur.execute("""
-                        INSERT INTO Users (FullName, CollegeEmail, PasswordHash, Role, Department, Course, Phone, ProfileImage)
-                        VALUES ('Student Records Admin (Academic Office)', 'student.admin@kiet.edu', ?, 'Admin', 'Academic Affairs & Student Records', 'Staff/Faculty', '9876543299', 'profile images/image2.jpg')
-                    """, (generate_password_hash('Admin@123'),))
 
-            # Seed default Categories if empty
             cur.execute("SELECT COUNT(*) FROM Categories")
             if cur.fetchone()[0] == 0:
                 categories = [
@@ -295,6 +309,7 @@ def _ensure_sqlite_initialized():
         finally:
             conn.close()
 
+
 def get_engine():
     global _ENGINE
     if _ENGINE is not None:
@@ -304,136 +319,32 @@ def get_engine():
         if _ENGINE is not None:
             return _ENGINE
 
-        target_engine = getattr(Config, 'DATABASE_ENGINE', '').lower()
-
-        # 1. Try MySQL (XAMPP / phpMyAdmin)
-        if target_engine in ('mysql', ''):
-            try:
-                import pymysql
-                conn = pymysql.connect(
-                    host=Config.MYSQL_HOST,
-                    port=Config.MYSQL_PORT,
-                    user=Config.MYSQL_USER,
-                    password=Config.MYSQL_PASSWORD,
-                    database=Config.MYSQL_DB,
-                    connect_timeout=2
-                )
-                conn.close()
-                _ENGINE = 'mysql'
-                return _ENGINE
-            except Exception:
-                if target_engine == 'mysql':
-                    pass # fallback to mssql/sqlite
-
-        # 2. Try Microsoft SQL Server
-        if target_engine in ('mssql', ''):
-            try:
-                import pyodbc
-                conn_str = Config.get_connection_string()
-                conn = pyodbc.connect(conn_str, timeout=2)
-                try:
-                    cur = conn.cursor()
-                    cur.execute("""
-                        IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Users') AND name = 'ProfileImage')
-                        BEGIN
-                            ALTER TABLE dbo.Users ADD ProfileImage NVARCHAR(500) NULL;
-                        END
-                    """)
-                    conn.commit()
-                except Exception:
-                    pass
-                conn.close()
-                _ENGINE = 'mssql'
-                return _ENGINE
-            except Exception:
-                pass
-
-        # 3. Fallback to SQLite
-        _ENGINE = 'sqlite'
-        _ensure_sqlite_initialized()
+        target_engine = (Config.DATABASE_ENGINE or 'mysql').lower()
+        if target_engine == 'sqlite':
+            _ENGINE = 'sqlite'
+            _ensure_sqlite_initialized()
+        else:
+            _ENGINE = 'mysql'
+            _ensure_mysql_compatibility()
         return _ENGINE
 
-def _adapt_mysql_sql(query, params):
-    params = list(params)
-    # 1. Strip dbo. prefix
-    query = re.sub(r'\bdbo\.', '', query, flags=re.IGNORECASE)
-
-    # 2. OUTPUT INSERTED -> RETURNING
-    output_match = re.search(r'OUTPUT\s+(.*?)\s+VALUES', query, re.IGNORECASE | re.DOTALL)
-    if output_match:
-        cols = output_match.group(1).replace('INSERTED.', '')
-        query = re.sub(r'OUTPUT\s+.*?\s+VALUES', 'VALUES', query, flags=re.IGNORECASE | re.DOTALL)
-        query = query.strip() + f' RETURNING {cols}'
-
-    # 3. SYSUTCDATETIME() -> CURRENT_TIMESTAMP()
-    query = re.sub(r'SYSUTCDATETIME\(\)', 'CURRENT_TIMESTAMP()', query, flags=re.IGNORECASE)
-
-    # 4. DATEDIFF(unit, start, end) -> TIMESTAMPDIFF(unit, start, end)
-    query = re.sub(r'DATEDIFF\s*\(\s*([a-zA-Z_]\w*)\s*,', r'TIMESTAMPDIFF(\1,', query, flags=re.IGNORECASE)
-
-    # 5. ISNULL -> IFNULL
-    query = re.sub(r'\bISNULL\s*\(', 'IFNULL(', query, flags=re.IGNORECASE)
-
-    # 6. OFFSET ? ROWS FETCH NEXT ? ROWS ONLY -> LIMIT ? OFFSET ?
-    if re.search(r'OFFSET\s+\?\s+ROWS\s+FETCH\s+NEXT\s+\?\s+ROWS\s+ONLY', query, re.IGNORECASE):
-        query = re.sub(r'OFFSET\s+\?\s+ROWS\s+FETCH\s+NEXT\s+\?\s+ROWS\s+ONLY', 'LIMIT ? OFFSET ?', query, flags=re.IGNORECASE)
-        if len(params) >= 2:
-            params[-2], params[-1] = params[-1], params[-2]
-
-    # 7. SELECT TOP (\d+) -> SELECT ... LIMIT \1
-    if re.search(r'SELECT\s+TOP\s+\d+', query, re.IGNORECASE):
-        query = re.sub(r'SELECT\s+TOP\s+(\d+)\s+(.*)', r'SELECT \2 LIMIT \1', query, flags=re.IGNORECASE | re.DOTALL)
-
-    # 8. Replace ? placeholder with %s for PyMySQL
-    query = query.replace('?', '%s')
-    return query, tuple(params)
 
 def _adapt_sqlite_sql(query, params):
-    params = list(params)
-    # Strip dbo. prefix for seamless SQLite query execution
-    query = re.sub(r'\bdbo\.', '', query, flags=re.IGNORECASE)
-
-    # 1. DATEDIFF unquoted unit: DATEDIFF(hour, ...) -> DATEDIFF('hour', ...)
-    query = re.sub(r'DATEDIFF\s*\(\s*([a-zA-Z_]\w*)\s*,', r"DATEDIFF('\1',", query, flags=re.IGNORECASE)
-
-    # 2. OUTPUT INSERTED -> RETURNING
-    output_match = re.search(r'OUTPUT\s+(.*?)\s+VALUES', query, re.IGNORECASE | re.DOTALL)
-    if output_match:
-        cols = output_match.group(1).replace('INSERTED.', '')
-        query = re.sub(r'OUTPUT\s+.*?\s+VALUES', 'VALUES', query, flags=re.IGNORECASE | re.DOTALL)
-        query = query.strip() + f' RETURNING {cols}'
-
-    # 3. OFFSET ? ROWS FETCH NEXT ? ROWS ONLY -> LIMIT ? OFFSET ?
-    if re.search(r'OFFSET\s+\?\s+ROWS\s+FETCH\s+NEXT\s+\?\s+ROWS\s+ONLY', query, re.IGNORECASE):
-        query = re.sub(r'OFFSET\s+\?\s+ROWS\s+FETCH\s+NEXT\s+\?\s+ROWS\s+ONLY', 'LIMIT ? OFFSET ?', query, flags=re.IGNORECASE)
-        if len(params) >= 2:
-            params[-2], params[-1] = params[-1], params[-2]
-
-    # 4. SELECT TOP (\d+) -> SELECT ... LIMIT \1
-    if re.search(r'SELECT\s+TOP\s+\d+', query, re.IGNORECASE):
-        query = re.sub(r'SELECT\s+TOP\s+(\d+)\s+(.*)', r'SELECT \2 LIMIT \1', query, flags=re.IGNORECASE | re.DOTALL)
-
+    """Adapt MySQL-style SQL queries when running in explicit SQLite fallback mode."""
+    query = query.replace('%s', '?')
+    query = re.sub(r'\bCURRENT_TIMESTAMP\(\)', 'SYSUTCDATETIME()', query, flags=re.IGNORECASE)
+    query = re.sub(r'\bUTC_TIMESTAMP\(\)', 'SYSUTCDATETIME()', query, flags=re.IGNORECASE)
+    query = re.sub(r'\bNOW\(\)', 'SYSUTCDATETIME()', query, flags=re.IGNORECASE)
+    query = re.sub(r'TIMESTAMPDIFF\s*\(\s*([a-zA-Z_]\w*)\s*,', r"DATEDIFF('\1',", query, flags=re.IGNORECASE)
+    query = re.sub(r'\bCAST\s*\(\s*Rating\s+AS\s+DOUBLE\s*\)', 'CAST(Rating AS REAL)', query, flags=re.IGNORECASE)
     return query, tuple(params)
+
 
 @contextmanager
 def get_db_connection():
+    """Yield an active database connection and ensure cleanup on exit."""
     engine = get_engine()
-    if engine == 'mysql':
-        import pymysql
-        conn = pymysql.connect(
-            host=Config.MYSQL_HOST,
-            port=Config.MYSQL_PORT,
-            user=Config.MYSQL_USER,
-            password=Config.MYSQL_PASSWORD,
-            database=Config.MYSQL_DB,
-            cursorclass=pymysql.cursors.DictCursor,
-            autocommit=False
-        )
-        try:
-            yield conn
-        finally:
-            conn.close()
-    elif engine == 'sqlite':
+    if engine == 'sqlite':
         conn = sqlite3.connect(SQLITE_DB_PATH, timeout=30.0)
         conn.execute("PRAGMA busy_timeout = 30000")
         conn.create_function('DATEDIFF', 3, _datediff)
@@ -443,74 +354,88 @@ def get_db_connection():
         finally:
             conn.close()
     else:
-        import pyodbc
-        conn_str = Config.get_connection_string()
-        conn = pyodbc.connect(conn_str)
+        conn = get_mysql_connection(include_database=True)
         try:
             yield conn
         finally:
-            conn.close()
+            if conn.is_connected():
+                conn.close()
+
 
 def query_db(query, params=(), one=False):
+    """Execute a read-only SQL query and return dict row(s)."""
     engine = get_engine()
-    if engine == 'mysql':
-        query, params = _adapt_mysql_sql(query, params)
-    elif engine == 'sqlite':
+    if engine == 'sqlite':
         query, params = _adapt_sqlite_sql(query, params)
+
     with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(query, params)
-        if one:
-            row = cursor.fetchone()
-            return dict_row(cursor, row) if row else None
-        else:
+        cursor = conn.cursor(dictionary=True) if engine == 'mysql' else conn.cursor()
+        try:
+            cursor.execute(query, params)
+            if one:
+                row = cursor.fetchone()
+                return dict_row(cursor, row) if row else None
             rows = cursor.fetchall()
             return [dict_row(cursor, r) for r in rows]
+        finally:
+            cursor.close()
+
 
 def execute_db(query, params=(), commit=True):
+    """
+    Execute a write SQL statement (INSERT/UPDATE/DELETE) with explicit commit/rollback.
+    Returns lastrowid for INSERTs, fetched rows if the statement yields rows, or rowcount.
+    """
     engine = get_engine()
-    if engine == 'mysql':
-        query, params = _adapt_mysql_sql(query, params)
-    elif engine == 'sqlite':
+    if engine == 'sqlite':
         query, params = _adapt_sqlite_sql(query, params)
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(query, params)
-        result = None
-        try:
-            if cursor.description:
-                rows = cursor.fetchall()
-                result = [dict_row(cursor, r) for r in rows]
-        except Exception:
-            result = None
 
-        if commit:
-            conn.commit()
-        return result
+    with get_db_connection() as conn:
+        cursor = conn.cursor(dictionary=True) if engine == 'mysql' else conn.cursor()
+        try:
+            cursor.execute(query, params)
+            if cursor.description:
+                result = [dict_row(cursor, r) for r in cursor.fetchall()]
+            elif cursor.lastrowid:
+                result = cursor.lastrowid
+            else:
+                result = cursor.rowcount
+
+            if commit:
+                conn.commit()
+            return result
+        except Exception:
+            if commit:
+                conn.rollback()
+            raise
+        finally:
+            cursor.close()
+
 
 def execute_transaction(operations):
+    """
+    Execute a sequence of (sql, params) statements atomically in a single transaction.
+    Commits if all succeed, rolls back on any error.
+    """
     engine = get_engine()
     with get_db_connection() as conn:
-        cursor = conn.cursor()
+        cursor = conn.cursor(dictionary=True) if engine == 'mysql' else conn.cursor()
         results = []
         try:
             for sql, params in operations:
-                if engine == 'mysql':
-                    sql, params = _adapt_mysql_sql(sql, params)
-                elif engine == 'sqlite':
+                if engine == 'sqlite':
                     sql, params = _adapt_sqlite_sql(sql, params)
                 cursor.execute(sql, params)
-                try:
-                    if cursor.description:
-                        rows = cursor.fetchall()
-                        results.append([dict_row(cursor, r) for r in rows])
-                    else:
-                        results.append(None)
-                except Exception:
-                    results.append(None)
+                if cursor.description:
+                    results.append([dict_row(cursor, r) for r in cursor.fetchall()])
+                elif cursor.lastrowid:
+                    results.append(cursor.lastrowid)
+                else:
+                    results.append(cursor.rowcount)
             conn.commit()
             return results
-        except Exception as e:
+        except Exception:
             conn.rollback()
-            raise e
-
+            raise
+        finally:
+            cursor.close()

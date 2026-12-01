@@ -322,7 +322,7 @@ def ai_detect_issue():
             }
 
         # Retrieve SLA from DB for the category
-        db_cat = query_db("SELECT SLA_Hours FROM dbo.Categories WHERE CategoryID = ?", (detected_issue['category_id'],), one=True)
+        db_cat = query_db("SELECT SLA_Hours FROM Categories WHERE CategoryID = %s", (detected_issue['category_id'],), one=True)
         sla_hours = db_cat['SLA_Hours'] if db_cat and 'SLA_Hours' in db_cat else 24
         detected_issue['sla_hours'] = sla_hours
 
@@ -339,7 +339,7 @@ def ai_detect_issue():
 
 @complaint_bp.route('/categories', methods=['GET'])
 def get_categories():
-    categories = query_db("SELECT CategoryID, CategoryName, SLA_Hours FROM dbo.Categories ORDER BY CategoryID ASC")
+    categories = query_db("SELECT CategoryID, CategoryName, SLA_Hours FROM Categories ORDER BY CategoryID ASC")
     return jsonify({'success': True, 'categories': categories})
 
 @complaint_bp.route('/complaints/create', methods=['POST'])
@@ -395,13 +395,18 @@ def create_complaint():
     except (ValueError, TypeError):
         return jsonify({'success': False, 'message': 'Invalid category identifier.'}), 400
 
-    category = query_db("SELECT CategoryID, CategoryName, SLA_Hours FROM dbo.Categories WHERE CategoryID = ?", (cat_id_int,), one=True)
+    category = query_db("SELECT CategoryID, CategoryName, SLA_Hours FROM Categories WHERE CategoryID = %s", (cat_id_int,), one=True)
     if not category:
         return jsonify({'success': False, 'message': 'Selected category does not exist in our system.'}), 400
 
-    # Ensure location is tagged within KIET campus premises (1.5 km radius geofence)
+    # Ensure location is tagged within KIET campus premises (1.5 km radius geofence) without overflowing VARCHAR(100)
     if 'kiet' not in location.lower() and 'campus' not in location.lower():
-        location = f"{location} (Reported at KIET Campus Premises - Within 1.5 km)"
+        long_suffix = " (Reported at KIET Campus Premises - Within 1.5 km)"
+        short_suffix = " (KIET Campus)"
+        if len(location) + len(long_suffix) <= 100:
+            location = f"{location}{long_suffix}"
+        elif len(location) + len(short_suffix) <= 100:
+            location = f"{location}{short_suffix}"
 
     # Handle image or video attachment upload (Compulsory Photo/Video Evidence)
     image_url = None
@@ -458,31 +463,33 @@ def create_complaint():
 
     # Insert complaint with coordinates and Upvotes = 0
     try:
-        inserted = execute_db("""
-            INSERT INTO dbo.Complaints (UserID, CategoryID, Title, Description, Location, Priority, Status, ImageAttachmentURL, Upvotes, Latitude, Longitude)
-            OUTPUT INSERTED.ComplaintID, INSERTED.Title, INSERTED.Status, INSERTED.CreatedAt
-            VALUES (?, ?, ?, ?, ?, ?, 'Pending', ?, 0, ?, ?)
+        complaint_id = execute_db("""
+            INSERT INTO Complaints (UserID, CategoryID, Title, Description, Location, Priority, Status, ImageAttachmentURL, Upvotes, Latitude, Longitude)
+            VALUES (%s, %s, %s, %s, %s, %s, 'Pending', %s, 0, %s, %s)
         """, (user_id, cat_id_int, title, description, location, priority, image_url, lat, lng))
     except Exception as e:
         return jsonify({'success': False, 'message': f'Database error while submitting grievance: {str(e)}'}), 500
 
-    if not inserted:
+    if not complaint_id:
         return jsonify({'success': False, 'message': 'Could not submit complaint to database.'}), 500
 
-    new_complaint = inserted[0]
-    complaint_id = new_complaint['ComplaintID']
+    new_complaint = query_db("""
+        SELECT ComplaintID, Title, Status, CreatedAt
+        FROM Complaints
+        WHERE ComplaintID = %s
+    """, (complaint_id,), one=True)
 
     # Insert initial timeline log
     try:
         execute_db("""
-            INSERT INTO dbo.ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
-            VALUES (?, ?, NULL, 'Pending', 'Grievance ticket registered by student.')
+            INSERT INTO ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
+            VALUES (%s, %s, NULL, 'Pending', 'Grievance ticket registered by student.')
         """, (complaint_id, user_id))
 
         if is_emergency_escalated:
             execute_db("""
-                INSERT INTO dbo.ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
-                VALUES (?, ?, 'Pending', 'Pending', '🚨 Auto-Escalation: Critical safety hazard detected. System automatically elevated priority to Emergency.')
+                INSERT INTO ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
+                VALUES (%s, %s, 'Pending', 'Pending', '🚨 Auto-Escalation: Critical safety hazard detected. System automatically elevated priority to Emergency.')
             """, (complaint_id, user_id))
     except Exception:
         pass  # non-critical for response
@@ -490,20 +497,20 @@ def create_complaint():
     # Fetch student details for notifications
     student = query_db("""
         SELECT UserID, FullName, CollegeEmail, Department, Course, Phone 
-        FROM dbo.Users 
-        WHERE UserID = ?
+        FROM Users 
+        WHERE UserID = %s
     """, (user_id,), one=True)
 
-    # 1. Insert System Notification into dbo.Notifications
+    # 1. Insert System Notification into Notifications
     try:
         student_display = student['FullName'] if student else 'Student'
         cat_name = category.get('CategoryName', 'Campus Service')
         notif_title = f"{'🚨 CRITICAL EMERGENCY: ' if is_emergency_escalated else f'New {priority} Grievance: '}{title[:55]}"
         notif_msg = f"{student_display} ({student.get('Department', '-')}) reported {priority.lower()} priority grievance #{complaint_id} at {location}."
         execute_db("""
-            INSERT INTO dbo.Notifications (ComplaintID, Title, Message, Priority, CategoryName, StudentName, IsRead)
-            VALUES (?, ?, ?, ?, ?, ?, 0)
-        """, (complaint_id, notif_title, notif_msg, priority, cat_name, student_display))
+            INSERT INTO Notifications (ComplaintID, Title, Message, Priority, CategoryName, StudentName, IsRead)
+            VALUES (%s, %s, %s, %s, %s, %s, 0)
+        """, (complaint_id, notif_title[:200], notif_msg[:500], priority, cat_name, student_display))
     except Exception as notif_err:
         print(f"[-] Non-critical error creating system notification: {notif_err}")
 
@@ -545,11 +552,11 @@ def get_student_complaints():
             assigned_u.FullName AS AssignedToName,
             cat.CategoryID, cat.CategoryName, cat.SLA_Hours,
             f.Rating AS FeedbackRating, f.Comments AS FeedbackComments
-        FROM dbo.Complaints c
-        INNER JOIN dbo.Categories cat ON c.CategoryID = cat.CategoryID
-        LEFT JOIN dbo.Users assigned_u ON c.AssignedToUserID = assigned_u.UserID
-        LEFT JOIN dbo.Feedback f ON c.ComplaintID = f.ComplaintID
-        WHERE c.UserID = ?
+        FROM Complaints c
+        INNER JOIN Categories cat ON c.CategoryID = cat.CategoryID
+        LEFT JOIN Users assigned_u ON c.AssignedToUserID = assigned_u.UserID
+        LEFT JOIN Feedback f ON c.ComplaintID = f.ComplaintID
+        WHERE c.UserID = %s
         ORDER BY c.CreatedAt DESC
     """, (user_id,))
 
@@ -587,11 +594,11 @@ def get_assigned_to_me_complaints():
             cat.CategoryID, cat.CategoryName, cat.SLA_Hours,
             u.FullName AS StudentName, u.CollegeEmail AS StudentEmail, u.Department AS StudentDepartment, u.Phone AS StudentPhone,
             f.Rating AS FeedbackRating, f.Comments AS FeedbackComments
-        FROM dbo.Complaints c
-        INNER JOIN dbo.Categories cat ON c.CategoryID = cat.CategoryID
-        INNER JOIN dbo.Users u ON c.UserID = u.UserID
-        LEFT JOIN dbo.Feedback f ON c.ComplaintID = f.ComplaintID
-        WHERE c.AssignedToUserID = ?
+        FROM Complaints c
+        INNER JOIN Categories cat ON c.CategoryID = cat.CategoryID
+        INNER JOIN Users u ON c.UserID = u.UserID
+        LEFT JOIN Feedback f ON c.ComplaintID = f.ComplaintID
+        WHERE c.AssignedToUserID = %s
         ORDER BY c.CreatedAt DESC
     """, (user_id,))
 
@@ -609,7 +616,7 @@ def update_assigned_complaint_status(complaint_id):
     and append an official resolution log to the audit timeline.
     """
     user_id = request.current_user['user_id']
-    user_name = request.current_user.get('fullname') or 'Assigned In-Charge'
+    user_name = request.current_user.get('full_name') or request.current_user.get('fullname') or 'Assigned In-Charge'
     role = request.current_user.get('role')
     data = request.get_json() or {}
 
@@ -622,7 +629,7 @@ def update_assigned_complaint_status(complaint_id):
     if not remarks or len(remarks) < 5:
         return jsonify({'success': False, 'message': 'Please provide action remarks (minimum 5 characters) for the record.'}), 400
 
-    complaint = query_db("SELECT ComplaintID, Status, AssignedToUserID, DepartmentTag FROM dbo.Complaints WHERE ComplaintID = ?", (complaint_id,), one=True)
+    complaint = query_db("SELECT ComplaintID, Status, AssignedToUserID, DepartmentTag FROM Complaints WHERE ComplaintID = %s", (complaint_id,), one=True)
     if not complaint:
         return jsonify({'success': False, 'message': 'Complaint ticket not found.'}), 404
 
@@ -632,18 +639,18 @@ def update_assigned_complaint_status(complaint_id):
 
     prev_status = complaint['Status']
     tag_info = f" [{complaint.get('DepartmentTag')}]" if complaint.get('DepartmentTag') else ""
-    full_remarks = f"{remarks} — [Action by In-Charge: {user_name}{tag_info}]"
+    full_remarks = f"{remarks} — [Action by In-Charge: {user_name}{tag_info}]"[:500]
 
     try:
         execute_transaction([
             (
-                "UPDATE dbo.Complaints SET Status = ?, UpdatedAt = SYSUTCDATETIME() WHERE ComplaintID = ?",
+                "UPDATE Complaints SET Status = %s, UpdatedAt = CURRENT_TIMESTAMP() WHERE ComplaintID = %s",
                 (new_status, complaint_id)
             ),
             (
                 """
-                INSERT INTO dbo.ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
+                VALUES (%s, %s, %s, %s, %s)
                 """,
                 (complaint_id, user_id, prev_status, new_status, full_remarks)
             )
@@ -675,12 +682,12 @@ def track_complaint(complaint_id):
             cat.CategoryID, cat.CategoryName, cat.SLA_Hours,
             u.FullName AS StudentName, u.CollegeEmail AS StudentEmail, u.Department AS StudentDepartment, u.Phone AS StudentPhone,
             f.FeedbackID, f.Rating AS FeedbackRating, f.Comments AS FeedbackComments, f.CreatedAt AS FeedbackDate
-        FROM dbo.Complaints c
-        INNER JOIN dbo.Categories cat ON c.CategoryID = cat.CategoryID
-        INNER JOIN dbo.Users u ON c.UserID = u.UserID
-        LEFT JOIN dbo.Users assigned_u ON c.AssignedToUserID = assigned_u.UserID
-        LEFT JOIN dbo.Feedback f ON c.ComplaintID = f.ComplaintID
-        WHERE c.ComplaintID = ?
+        FROM Complaints c
+        INNER JOIN Categories cat ON c.CategoryID = cat.CategoryID
+        INNER JOIN Users u ON c.UserID = u.UserID
+        LEFT JOIN Users assigned_u ON c.AssignedToUserID = assigned_u.UserID
+        LEFT JOIN Feedback f ON c.ComplaintID = f.ComplaintID
+        WHERE c.ComplaintID = %s
     """, (complaint_id,), one=True)
 
     if not complaint:
@@ -693,12 +700,12 @@ def track_complaint(complaint_id):
     # Fetch chronological timeline
     timeline = query_db("""
         SELECT 
-            t.LogID, t.PreviousStatus, t.NewStatus, t.Remarks, t.Timestamp,
+            t.LogID, t.PreviousStatus, t.NewStatus, t.Remarks, t.`Timestamp`,
             u.FullName AS UpdatedByName, u.Role AS UpdatedByRole
-        FROM dbo.ComplaintTimeline t
-        INNER JOIN dbo.Users u ON t.UpdatedByUserID = u.UserID
-        WHERE t.ComplaintID = ?
-        ORDER BY t.Timestamp ASC
+        FROM ComplaintTimeline t
+        INNER JOIN Users u ON t.UpdatedByUserID = u.UserID
+        WHERE t.ComplaintID = %s
+        ORDER BY t.`Timestamp` ASC
     """, (complaint_id,))
 
     return jsonify({
@@ -728,8 +735,8 @@ def check_duplicate():
             c.ComplaintID, c.Title, c.Description, c.Location, c.Priority, c.Status,
             c.Upvotes, c.Latitude, c.Longitude, c.ImageAttachmentURL, c.CreatedAt,
             cat.CategoryID, cat.CategoryName
-        FROM dbo.Complaints c
-        INNER JOIN dbo.Categories cat ON c.CategoryID = cat.CategoryID
+        FROM Complaints c
+        INNER JOIN Categories cat ON c.CategoryID = cat.CategoryID
         WHERE c.Status IN ('Pending', 'In Progress')
         ORDER BY c.Upvotes DESC, c.CreatedAt DESC
     """)
@@ -811,7 +818,7 @@ def upvote_complaint(complaint_id):
     """
     user_id = request.current_user['user_id']
 
-    complaint = query_db("SELECT ComplaintID, Title, Status, Upvotes FROM dbo.Complaints WHERE ComplaintID = ?", (complaint_id,), one=True)
+    complaint = query_db("SELECT ComplaintID, Title, Status, Upvotes FROM Complaints WHERE ComplaintID = %s", (complaint_id,), one=True)
     if not complaint:
         return jsonify({'success': False, 'message': 'Complaint ticket not found.'}), 404
 
@@ -819,8 +826,8 @@ def upvote_complaint(complaint_id):
         return jsonify({'success': False, 'message': f'Cannot upvote a ticket that is already {complaint["Status"]}.'}), 400
 
     existing_upvote = query_db("""
-        SELECT UpvoteID FROM dbo.ComplaintUpvotes 
-        WHERE ComplaintID = ? AND UserID = ?
+        SELECT UpvoteID FROM ComplaintUpvotes 
+        WHERE ComplaintID = %s AND UserID = %s
     """, (complaint_id, user_id), one=True)
 
     if existing_upvote:
@@ -833,22 +840,22 @@ def upvote_complaint(complaint_id):
 
     try:
         execute_db("""
-            INSERT INTO dbo.ComplaintUpvotes (ComplaintID, UserID)
-            VALUES (?, ?)
+            INSERT INTO ComplaintUpvotes (ComplaintID, UserID)
+            VALUES (%s, %s)
         """, (complaint_id, user_id))
 
         execute_db("""
-            UPDATE dbo.Complaints 
+            UPDATE Complaints 
             SET Upvotes = Upvotes + 1 
-            WHERE ComplaintID = ?
+            WHERE ComplaintID = %s
         """, (complaint_id,))
 
-        updated_complaint = query_db("SELECT Upvotes FROM dbo.Complaints WHERE ComplaintID = ?", (complaint_id,), one=True)
+        updated_complaint = query_db("SELECT Upvotes FROM Complaints WHERE ComplaintID = %s", (complaint_id,), one=True)
         new_count = updated_complaint['Upvotes'] if updated_complaint else (complaint['Upvotes'] + 1)
 
         execute_db("""
-            INSERT INTO dbo.ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
+            VALUES (%s, %s, %s, %s, %s)
         """, (complaint_id, user_id, complaint['Status'], complaint['Status'], f"Grievance upvoted and prioritized by student. Total endorsements: {new_count}."))
 
         return jsonify({
@@ -871,9 +878,9 @@ def get_map_complaints():
             c.Latitude, c.Longitude, c.Upvotes, c.ImageAttachmentURL, c.CreatedAt,
             cat.CategoryID, cat.CategoryName,
             u.FullName AS StudentName, u.Department AS StudentDepartment
-        FROM dbo.Complaints c
-        INNER JOIN dbo.Categories cat ON c.CategoryID = cat.CategoryID
-        INNER JOIN dbo.Users u ON c.UserID = u.UserID
+        FROM Complaints c
+        INNER JOIN Categories cat ON c.CategoryID = cat.CategoryID
+        INNER JOIN Users u ON c.UserID = u.UserID
         ORDER BY c.CreatedAt DESC
     """)
 
@@ -919,8 +926,8 @@ def submit_feedback():
 
     complaint = query_db("""
         SELECT ComplaintID, UserID, Status 
-        FROM dbo.Complaints 
-        WHERE ComplaintID = ?
+        FROM Complaints 
+        WHERE ComplaintID = %s
     """, (complaint_id,), one=True)
 
     if not complaint:
@@ -933,18 +940,23 @@ def submit_feedback():
         return jsonify({'success': False, 'message': 'Feedback can only be provided for resolved complaints.'}), 400
 
     # Check if already submitted
-    existing = query_db("SELECT FeedbackID FROM dbo.Feedback WHERE ComplaintID = ?", (complaint_id,), one=True)
+    existing = query_db("SELECT FeedbackID FROM Feedback WHERE ComplaintID = %s", (complaint_id,), one=True)
     if existing:
         return jsonify({'success': False, 'message': 'Feedback has already been submitted for this complaint.'}), 409
 
-    result = execute_db("""
-        INSERT INTO dbo.Feedback (ComplaintID, UserID, Rating, Comments)
-        OUTPUT INSERTED.FeedbackID, INSERTED.Rating, INSERTED.Comments, INSERTED.CreatedAt
-        VALUES (?, ?, ?, ?)
+    feedback_id = execute_db("""
+        INSERT INTO Feedback (ComplaintID, UserID, Rating, Comments)
+        VALUES (%s, %s, %s, %s)
     """, (complaint_id, user_id, rating, comments))
+
+    feedback = query_db("""
+        SELECT FeedbackID, Rating, Comments, CreatedAt
+        FROM Feedback
+        WHERE FeedbackID = %s
+    """, (feedback_id,), one=True) if feedback_id else None
 
     return jsonify({
         'success': True,
         'message': 'Thank you! Your feedback has been recorded.',
-        'feedback': result[0] if result else None
+        'feedback': feedback
     }), 201

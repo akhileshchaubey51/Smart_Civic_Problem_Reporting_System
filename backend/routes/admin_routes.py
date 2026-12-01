@@ -37,20 +37,20 @@ def get_all_complaints():
     params = []
 
     if search:
-        where_clauses.append("(c.Title LIKE ? OR c.Description LIKE ? OR c.Location LIKE ? OR u.FullName LIKE ? OR u.CollegeEmail LIKE ? OR c.DepartmentTag LIKE ? OR assigned_u.FullName LIKE ?)")
+        where_clauses.append("(c.Title LIKE %s OR c.Description LIKE %s OR c.Location LIKE %s OR u.FullName LIKE %s OR u.CollegeEmail LIKE %s OR c.DepartmentTag LIKE %s OR assigned_u.FullName LIKE %s)")
         wildcard = f"%{search}%"
         params.extend([wildcard, wildcard, wildcard, wildcard, wildcard, wildcard, wildcard])
 
     if status and status.lower() != 'all':
-        where_clauses.append("c.Status = ?")
+        where_clauses.append("c.Status = %s")
         params.append(status)
 
     if category_id and category_id.lower() != 'all':
-        where_clauses.append("c.CategoryID = ?")
+        where_clauses.append("c.CategoryID = %s")
         params.append(category_id)
 
     if priority and priority.lower() != 'all':
-        where_clauses.append("c.Priority = ?")
+        where_clauses.append("c.Priority = %s")
         params.append(priority)
 
     where_sql = " AND ".join(where_clauses)
@@ -58,10 +58,10 @@ def get_all_complaints():
     # Count total records
     count_sql = f"""
         SELECT COUNT(*) AS TotalCount
-        FROM dbo.Complaints c
-        INNER JOIN dbo.Users u ON c.UserID = u.UserID
-        INNER JOIN dbo.Categories cat ON c.CategoryID = cat.CategoryID
-        LEFT JOIN dbo.Users assigned_u ON c.AssignedToUserID = assigned_u.UserID
+        FROM Complaints c
+        INNER JOIN Users u ON c.UserID = u.UserID
+        INNER JOIN Categories cat ON c.CategoryID = cat.CategoryID
+        LEFT JOIN Users assigned_u ON c.AssignedToUserID = assigned_u.UserID
         WHERE {where_sql}
     """
     total_result = query_db(count_sql, params, one=True)
@@ -79,20 +79,20 @@ def get_all_complaints():
             u.UserID, u.FullName AS StudentName, u.CollegeEmail AS StudentEmail, u.Department AS StudentDepartment, u.Phone AS StudentPhone,
             f.Rating AS FeedbackRating, f.Comments AS FeedbackComments,
             CASE 
-                WHEN c.Status IN ('Pending', 'In Progress') AND DATEDIFF(hour, c.CreatedAt, SYSUTCDATETIME()) > cat.SLA_Hours THEN 1
+                WHEN c.Status IN ('Pending', 'In Progress') AND TIMESTAMPDIFF(HOUR, c.CreatedAt, CURRENT_TIMESTAMP()) > cat.SLA_Hours THEN 1
                 ELSE 0 
             END AS IsSLAOverdue,
-            DATEDIFF(hour, c.CreatedAt, SYSUTCDATETIME()) AS AgeHours
-        FROM dbo.Complaints c
-        INNER JOIN dbo.Users u ON c.UserID = u.UserID
-        INNER JOIN dbo.Categories cat ON c.CategoryID = cat.CategoryID
-        LEFT JOIN dbo.Users assigned_u ON c.AssignedToUserID = assigned_u.UserID
-        LEFT JOIN dbo.Feedback f ON c.ComplaintID = f.ComplaintID
+            TIMESTAMPDIFF(HOUR, c.CreatedAt, CURRENT_TIMESTAMP()) AS AgeHours
+        FROM Complaints c
+        INNER JOIN Users u ON c.UserID = u.UserID
+        INNER JOIN Categories cat ON c.CategoryID = cat.CategoryID
+        LEFT JOIN Users assigned_u ON c.AssignedToUserID = assigned_u.UserID
+        LEFT JOIN Feedback f ON c.ComplaintID = f.ComplaintID
         WHERE {where_sql}
         ORDER BY c.CreatedAt DESC
-        OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+        LIMIT %s OFFSET %s
     """
-    paged_params = list(params) + [offset, limit]
+    paged_params = list(params) + [limit, offset]
     complaints = query_db(data_sql, paged_params)
 
     total_pages = (total_count + limit - 1) // limit if total_count > 0 else 1
@@ -131,13 +131,13 @@ def assign_complaint(complaint_id):
     if not department_tag and not assigned_user_id:
         return jsonify({'success': False, 'message': 'Please provide a department tag or select an in-charge user to assign.'}), 400
 
-    complaint = query_db("SELECT ComplaintID, Title, Status, Priority, CategoryID FROM dbo.Complaints WHERE ComplaintID = ?", (complaint_id,), one=True)
+    complaint = query_db("SELECT ComplaintID, Title, Status, Priority, CategoryID FROM Complaints WHERE ComplaintID = %s", (complaint_id,), one=True)
     if not complaint:
         return jsonify({'success': False, 'message': 'Complaint ticket not found.'}), 404
 
     assigned_user = None
     if assigned_user_id:
-        assigned_user = query_db("SELECT UserID, FullName, CollegeEmail, Department, Role FROM dbo.Users WHERE UserID = ?", (assigned_user_id,), one=True)
+        assigned_user = query_db("SELECT UserID, FullName, CollegeEmail, Department, Role FROM Users WHERE UserID = %s", (assigned_user_id,), one=True)
         if not assigned_user:
             return jsonify({'success': False, 'message': 'Selected in-charge user was not found.'}), 404
         if assigned_user.get('Role') == 'Student':
@@ -146,22 +146,22 @@ def assign_complaint(complaint_id):
     assigned_name = assigned_user['FullName'] if assigned_user else "Department Cell"
     tag_display = department_tag if department_tag else (assigned_user['Department'] if assigned_user else 'General Maintenance')
 
-    timeline_remarks = f"Ticket Tagged & Assigned to: {assigned_name} (Tag: {tag_display}). Admin Directive: {notes if notes else 'Assigned for immediate inspection and action.'}"
+    timeline_remarks = f"Ticket Tagged & Assigned to: {assigned_name} (Tag: {tag_display}). Admin Directive: {notes if notes else 'Assigned for immediate inspection and action.'}"[:500]
 
     try:
         execute_transaction([
             (
                 """
-                UPDATE dbo.Complaints 
-                SET AssignedToUserID = ?, DepartmentTag = ?, AssignedAt = SYSUTCDATETIME(), AssignedNotes = ?, UpdatedAt = SYSUTCDATETIME()
-                WHERE ComplaintID = ?
+                UPDATE Complaints 
+                SET AssignedToUserID = %s, DepartmentTag = %s, AssignedAt = CURRENT_TIMESTAMP(), AssignedNotes = %s, UpdatedAt = CURRENT_TIMESTAMP()
+                WHERE ComplaintID = %s
                 """,
-                (assigned_user_id, tag_display, notes, complaint_id)
+                (assigned_user_id, tag_display[:100], notes[:500], complaint_id)
             ),
             (
                 """
-                INSERT INTO dbo.ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
+                VALUES (%s, %s, %s, %s, %s)
                 """,
                 (complaint_id, admin_id, complaint['Status'], complaint['Status'], timeline_remarks)
             )
@@ -171,15 +171,15 @@ def assign_complaint(complaint_id):
         if assigned_user:
             try:
                 execute_db("""
-                    INSERT INTO dbo.Notifications (ComplaintID, Title, Message, Priority, CategoryName, StudentName, IsRead, UserID)
-                    VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                    INSERT INTO Notifications (ComplaintID, Title, Message, Priority, CategoryName, StudentName, IsRead, UserID)
+                    VALUES (%s, %s, %s, %s, %s, %s, 0, %s)
                 """, (
                     complaint_id,
-                    f"🎯 Assigned Grievance #{complaint_id}",
-                    f"Admin has tagged your ID for issue: '{complaint['Title']}' (Tag: {tag_display}). Note: {notes if notes else 'Action required.'}",
+                    f"🎯 Assigned Grievance #{complaint_id}"[:200],
+                    f"Admin has tagged your ID for issue: '{complaint['Title']}' (Tag: {tag_display}). Note: {notes if notes else 'Action required.'}"[:500],
                     complaint['Priority'],
-                    tag_display,
-                    assigned_user['FullName'],
+                    tag_display[:50],
+                    assigned_user['FullName'][:100],
                     assigned_user_id
                 ))
             except Exception:
@@ -213,7 +213,7 @@ def update_complaint_status(complaint_id):
         return jsonify({'success': False, 'message': 'Invalid status. Allowed: Pending, In Progress, Resolved, Rejected'}), 400
 
     # Fetch current complaint
-    current = query_db("SELECT ComplaintID, Status FROM dbo.Complaints WHERE ComplaintID = ?", (complaint_id,), one=True)
+    current = query_db("SELECT ComplaintID, Status FROM Complaints WHERE ComplaintID = %s", (complaint_id,), one=True)
     if not current:
         return jsonify({'success': False, 'message': 'Complaint not found.'}), 404
 
@@ -224,13 +224,13 @@ def update_complaint_status(complaint_id):
     try:
         execute_transaction([
             (
-                "UPDATE dbo.Complaints SET Status = ?, UpdatedAt = SYSUTCDATETIME() WHERE ComplaintID = ?",
+                "UPDATE Complaints SET Status = %s, UpdatedAt = CURRENT_TIMESTAMP() WHERE ComplaintID = %s",
                 (new_status, complaint_id)
             ),
             (
                 """
-                INSERT INTO dbo.ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO ComplaintTimeline (ComplaintID, UpdatedByUserID, PreviousStatus, NewStatus, Remarks)
+                VALUES (%s, %s, %s, %s, %s)
                 """,
                 (complaint_id, admin_id, prev_status, new_status, remarks)
             )
@@ -258,7 +258,7 @@ def get_admin_stats():
             SUM(CASE WHEN Status = 'In Progress' THEN 1 ELSE 0 END) AS InProgress,
             SUM(CASE WHEN Status = 'Resolved' THEN 1 ELSE 0 END) AS Resolved,
             SUM(CASE WHEN Status = 'Rejected' THEN 1 ELSE 0 END) AS Rejected
-        FROM dbo.Complaints
+        FROM Complaints
     """, one=True) or {'Total': 0, 'Pending': 0, 'InProgress': 0, 'Resolved': 0, 'Rejected': 0}
 
     total = overview.get('Total', 0) or 0
@@ -268,15 +268,15 @@ def get_admin_stats():
     # 2. SLA Overdue count (open tickets exceeding SLA)
     sla_query = query_db("""
         SELECT COUNT(*) AS OverdueCount
-        FROM dbo.Complaints c
-        INNER JOIN dbo.Categories cat ON c.CategoryID = cat.CategoryID
+        FROM Complaints c
+        INNER JOIN Categories cat ON c.CategoryID = cat.CategoryID
         WHERE c.Status IN ('Pending', 'In Progress')
-          AND DATEDIFF(hour, c.CreatedAt, SYSUTCDATETIME()) > cat.SLA_Hours
+          AND TIMESTAMPDIFF(HOUR, c.CreatedAt, CURRENT_TIMESTAMP()) > cat.SLA_Hours
     """, one=True)
     overdue_count = sla_query['OverdueCount'] if sla_query else 0
 
     # 3. Average Rating
-    rating_query = query_db("SELECT AVG(CAST(Rating AS FLOAT)) AS AvgRating, COUNT(*) AS TotalRatings FROM dbo.Feedback", one=True)
+    rating_query = query_db("SELECT AVG(CAST(Rating AS DOUBLE)) AS AvgRating, COUNT(*) AS TotalRatings FROM Feedback", one=True)
     avg_rating = round(rating_query['AvgRating'], 2) if rating_query and rating_query['AvgRating'] is not None else 0.0
 
     # 4. Category breakdown
@@ -286,8 +286,8 @@ def get_admin_stats():
             COUNT(c.ComplaintID) AS TotalIssues,
             SUM(CASE WHEN c.Status = 'Resolved' THEN 1 ELSE 0 END) AS ResolvedIssues,
             cat.SLA_Hours
-        FROM dbo.Categories cat
-        LEFT JOIN dbo.Complaints c ON cat.CategoryID = c.CategoryID
+        FROM Categories cat
+        LEFT JOIN Complaints c ON cat.CategoryID = c.CategoryID
         GROUP BY cat.CategoryName, cat.SLA_Hours
         ORDER BY TotalIssues DESC
     """)
@@ -297,7 +297,7 @@ def get_admin_stats():
         SELECT 
             Priority,
             COUNT(*) AS Count
-        FROM dbo.Complaints
+        FROM Complaints
         GROUP BY Priority
     """)
 
@@ -306,8 +306,8 @@ def get_admin_stats():
         SELECT 
             u.Department,
             COUNT(c.ComplaintID) AS Count
-        FROM dbo.Complaints c
-        INNER JOIN dbo.Users u ON c.UserID = u.UserID
+        FROM Complaints c
+        INNER JOIN Users u ON c.UserID = u.UserID
         GROUP BY u.Department
         ORDER BY Count DESC
     """)
@@ -342,20 +342,20 @@ def export_csv():
     params = []
 
     if search:
-        where_clauses.append("(c.Title LIKE ? OR c.Description LIKE ? OR c.Location LIKE ? OR u.FullName LIKE ?)")
+        where_clauses.append("(c.Title LIKE %s OR c.Description LIKE %s OR c.Location LIKE %s OR u.FullName LIKE %s)")
         wildcard = f"%{search}%"
         params.extend([wildcard, wildcard, wildcard, wildcard])
 
     if status and status.lower() != 'all':
-        where_clauses.append("c.Status = ?")
+        where_clauses.append("c.Status = %s")
         params.append(status)
 
     if category_id and category_id.lower() != 'all':
-        where_clauses.append("c.CategoryID = ?")
+        where_clauses.append("c.CategoryID = %s")
         params.append(category_id)
 
     if priority and priority.lower() != 'all':
-        where_clauses.append("c.Priority = ?")
+        where_clauses.append("c.Priority = %s")
         params.append(priority)
 
     where_sql = " AND ".join(where_clauses)
@@ -376,10 +376,10 @@ def export_csv():
             c.UpdatedAt,
             f.Rating AS FeedbackRating,
             f.Comments AS FeedbackComments
-        FROM dbo.Complaints c
-        INNER JOIN dbo.Users u ON c.UserID = u.UserID
-        INNER JOIN dbo.Categories cat ON c.CategoryID = cat.CategoryID
-        LEFT JOIN dbo.Feedback f ON c.ComplaintID = f.ComplaintID
+        FROM Complaints c
+        INNER JOIN Users u ON c.UserID = u.UserID
+        INNER JOIN Categories cat ON c.CategoryID = cat.CategoryID
+        LEFT JOIN Feedback f ON c.ComplaintID = f.ComplaintID
         WHERE {where_sql}
         ORDER BY c.CreatedAt DESC
     """, params)
@@ -529,7 +529,7 @@ def admin_create_user():
             }), 400
 
     # Check for existing email in database
-    existing = query_db("SELECT UserID FROM dbo.Users WHERE CollegeEmail = ?", (college_email,), one=True)
+    existing = query_db("SELECT UserID FROM Users WHERE CollegeEmail = %s", (college_email,), one=True)
     if existing:
         return jsonify({
             'success': False,
@@ -538,16 +538,24 @@ def admin_create_user():
 
     pwd_hash = hash_password(password)
 
-    inserted = execute_db("""
-        INSERT INTO dbo.Users (FullName, CollegeEmail, PasswordHash, Role, Department, Course, Phone, ProfileImage)
-        OUTPUT INSERTED.UserID, INSERTED.FullName, INSERTED.CollegeEmail, INSERTED.Role, INSERTED.Department, INSERTED.Course, INSERTED.Phone, INSERTED.ProfileImage, INSERTED.CreatedAt
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """, (full_name, college_email, pwd_hash, role, department, course, phone, profile_image))
+    try:
+        new_user_id = execute_db("""
+            INSERT INTO Users (FullName, CollegeEmail, PasswordHash, Role, Department, Course, Phone, ProfileImage)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """, (full_name, college_email, pwd_hash, role, department, course, phone, profile_image))
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'Failed to create user account in database: {str(e)}'}), 400
 
-    if not inserted:
+    if not new_user_id:
         return jsonify({'success': False, 'message': 'Failed to create user account in database.'}), 500
 
-    new_user = inserted[0]
+    new_user = query_db("""
+        SELECT UserID, FullName, CollegeEmail, Role, Department, Course, Phone, ProfileImage, CreatedAt
+        FROM Users
+        WHERE UserID = %s
+    """, (new_user_id,), one=True)
+    if not new_user:
+        return jsonify({'success': False, 'message': 'Failed to create user account in database.'}), 500
 
     return jsonify({
         'success': True,
@@ -578,19 +586,19 @@ def admin_get_users():
     params = []
 
     if search:
-        where_clauses.append("(FullName LIKE ? OR CollegeEmail LIKE ? OR Department LIKE ? OR Course LIKE ? OR Phone LIKE ?)")
+        where_clauses.append("(FullName LIKE %s OR CollegeEmail LIKE %s OR Department LIKE %s OR Course LIKE %s OR Phone LIKE %s)")
         wildcard = f"%{search}%"
         params.extend([wildcard, wildcard, wildcard, wildcard, wildcard])
 
     if role and role in ('Student', 'Staff', 'Admin'):
-        where_clauses.append("Role = ?")
+        where_clauses.append("Role = %s")
         params.append(role)
 
     where_sql = " AND ".join(where_clauses)
 
     users = query_db(f"""
         SELECT UserID, FullName, CollegeEmail, Role, Department, Course, Phone, ProfileImage, CreatedAt
-        FROM dbo.Users
+        FROM Users
         WHERE {where_sql}
         ORDER BY CreatedAt DESC
     """, params)
@@ -609,8 +617,8 @@ def admin_get_user_details(user_id):
     """
     user = query_db("""
         SELECT UserID, FullName, CollegeEmail, Role, Department, Course, Phone, ProfileImage, CreatedAt
-        FROM dbo.Users
-        WHERE UserID = ?
+        FROM Users
+        WHERE UserID = %s
     """, (user_id,), one=True)
 
     if not user:
@@ -628,7 +636,7 @@ def admin_update_user(user_id):
     """
     user = query_db("""
         SELECT UserID, FullName, CollegeEmail, Role, Department, Course, Phone, ProfileImage 
-        FROM dbo.Users WHERE UserID = ?
+        FROM Users WHERE UserID = %s
     """, (user_id,), one=True)
     if not user:
         return jsonify({'success': False, 'message': 'User record not found.'}), 404
@@ -682,7 +690,7 @@ def admin_update_user(user_id):
             }), 400
 
     # Check for email conflict with other users
-    existing = query_db("SELECT UserID FROM dbo.Users WHERE CollegeEmail = ? AND UserID != ?", (college_email, user_id), one=True)
+    existing = query_db("SELECT UserID FROM Users WHERE CollegeEmail = %s AND UserID != %s", (college_email, user_id), one=True)
     if existing:
         return jsonify({
             'success': False,
@@ -727,20 +735,20 @@ def admin_update_user(user_id):
             return jsonify({'success': False, 'message': 'New password must be between 6 and 100 characters long.'}), 400
         pwd_hash = hash_password(new_password)
         execute_db("""
-            UPDATE dbo.Users
-            SET FullName = ?, CollegeEmail = ?, PasswordHash = ?, Role = ?, Department = ?, Course = ?, Phone = ?, ProfileImage = ?
-            WHERE UserID = ?
+            UPDATE Users
+            SET FullName = %s, CollegeEmail = %s, PasswordHash = %s, Role = %s, Department = %s, Course = %s, Phone = %s, ProfileImage = %s
+            WHERE UserID = %s
         """, (full_name, college_email, pwd_hash, role, department, course, phone, profile_image, user_id))
     else:
         execute_db("""
-            UPDATE dbo.Users
-            SET FullName = ?, CollegeEmail = ?, Role = ?, Department = ?, Course = ?, Phone = ?, ProfileImage = ?
-            WHERE UserID = ?
+            UPDATE Users
+            SET FullName = %s, CollegeEmail = %s, Role = %s, Department = %s, Course = %s, Phone = %s, ProfileImage = %s
+            WHERE UserID = %s
         """, (full_name, college_email, role, department, course, phone, profile_image, user_id))
 
     updated_user = query_db("""
         SELECT UserID, FullName, CollegeEmail, Role, Department, Course, Phone, ProfileImage, CreatedAt
-        FROM dbo.Users WHERE UserID = ?
+        FROM Users WHERE UserID = %s
     """, (user_id,), one=True)
 
     return jsonify({
@@ -761,7 +769,7 @@ def admin_get_uploaded_files():
     files = []
 
     # Map filenames to complaint info
-    complaint_rows = query_db("SELECT ComplaintID, Title, ImageAttachmentURL, CreatedAt FROM dbo.Complaints WHERE ImageAttachmentURL IS NOT NULL")
+    complaint_rows = query_db("SELECT ComplaintID, Title, ImageAttachmentURL, CreatedAt FROM Complaints WHERE ImageAttachmentURL IS NOT NULL")
     complaint_map = {}
     for c in (complaint_rows or []):
         if c.get('ImageAttachmentURL'):
@@ -769,7 +777,7 @@ def admin_get_uploaded_files():
             complaint_map[fname] = c
 
     # Map filenames to user info
-    user_rows = query_db("SELECT UserID, FullName, Role, ProfileImage FROM dbo.Users WHERE ProfileImage IS NOT NULL")
+    user_rows = query_db("SELECT UserID, FullName, Role, ProfileImage FROM Users WHERE ProfileImage IS NOT NULL")
     user_map = {}
     for u in (user_rows or []):
         if u.get('ProfileImage'):
@@ -889,15 +897,16 @@ def get_admin_notifications():
     Retrieve real-time system notifications for administrators.
     Returns unread count and latest 25 notifications.
     """
-    unread_res = query_db("SELECT COUNT(*) AS UnreadCount FROM dbo.Notifications WHERE IsRead = 0", one=True)
+    unread_res = query_db("SELECT COUNT(*) AS UnreadCount FROM Notifications WHERE IsRead = 0", one=True)
     unread_count = unread_res['UnreadCount'] if unread_res else 0
 
     notifications = query_db("""
-        SELECT TOP 25 
+        SELECT 
             NotificationID, ComplaintID, Title, Message, Priority, 
             CategoryName, StudentName, IsRead, CreatedAt
-        FROM dbo.Notifications
+        FROM Notifications
         ORDER BY CreatedAt DESC
+        LIMIT 25
     """)
 
     return jsonify({
@@ -912,7 +921,7 @@ def mark_notification_read(notification_id):
     """
     Mark a single notification as read.
     """
-    execute_db("UPDATE dbo.Notifications SET IsRead = 1 WHERE NotificationID = ?", (notification_id,))
+    execute_db("UPDATE Notifications SET IsRead = 1 WHERE NotificationID = %s", (notification_id,))
     return jsonify({
         'success': True,
         'message': f'Notification #{notification_id} marked as read.'
@@ -924,7 +933,7 @@ def mark_all_notifications_read():
     """
     Mark all notifications as read.
     """
-    execute_db("UPDATE dbo.Notifications SET IsRead = 1 WHERE IsRead = 0")
+    execute_db("UPDATE Notifications SET IsRead = 1 WHERE IsRead = 0")
     return jsonify({
         'success': True,
         'message': 'All notifications marked as read.'

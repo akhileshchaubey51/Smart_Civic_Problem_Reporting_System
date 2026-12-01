@@ -94,7 +94,7 @@ def register():
     course = infer_course(department, course)
 
     # Check for existing email
-    existing = query_db("SELECT UserID FROM dbo.Users WHERE CollegeEmail = ?", (college_email,), one=True)
+    existing = query_db("SELECT UserID FROM Users WHERE CollegeEmail = %s", (college_email,), one=True)
     if existing:
         return jsonify({
             'success': False, 
@@ -103,16 +103,22 @@ def register():
 
     # Hash password and insert
     pwd_hash = hash_password(password)
-    result = execute_db("""
-        INSERT INTO dbo.Users (FullName, CollegeEmail, PasswordHash, Role, Department, Course, Phone)
-        OUTPUT INSERTED.UserID, INSERTED.FullName, INSERTED.CollegeEmail, INSERTED.Role, INSERTED.Department, INSERTED.Course, INSERTED.Phone, INSERTED.CreatedAt
-        VALUES (?, ?, ?, 'Student', ?, ?, ?)
+    new_user_id = execute_db("""
+        INSERT INTO Users (FullName, CollegeEmail, PasswordHash, Role, Department, Course, Phone)
+        VALUES (%s, %s, %s, 'Student', %s, %s, %s)
     """, (full_name, college_email, pwd_hash, department, course, phone))
 
-    if not result:
+    if not new_user_id:
         return jsonify({'success': False, 'message': 'Failed to create student account.'}), 500
 
-    user = result[0]
+    user = query_db("""
+        SELECT UserID, FullName, CollegeEmail, Role, Department, Course, Phone, CreatedAt
+        FROM Users
+        WHERE UserID = %s
+    """, (new_user_id,), one=True)
+    if not user:
+        return jsonify({'success': False, 'message': 'Failed to create student account.'}), 500
+
     token = generate_token(user)
 
     return jsonify({
@@ -152,8 +158,8 @@ def login():
 
     user = query_db("""
         SELECT UserID, FullName, CollegeEmail, PasswordHash, Role, Department, Course, Phone, ProfileImage, CreatedAt
-        FROM dbo.Users 
-        WHERE CollegeEmail = ?
+        FROM Users 
+        WHERE CollegeEmail = %s
     """, (college_email,), one=True)
 
     if not user or not verify_password(password, user['PasswordHash']):
@@ -182,8 +188,8 @@ def login():
 def get_current_user():
     user = query_db("""
         SELECT UserID, FullName, CollegeEmail, Role, Department, Course, Phone, ProfileImage, CreatedAt
-        FROM dbo.Users 
-        WHERE UserID = ?
+        FROM Users 
+        WHERE UserID = %s
     """, (request.current_user['user_id'],), one=True)
 
     if not user:
@@ -222,7 +228,7 @@ def update_profile_photo():
     if not image_url:
         return jsonify({'success': False, 'message': 'No profile photo file or image URL provided.'}), 400
 
-    execute_db("UPDATE dbo.Users SET ProfileImage = ? WHERE UserID = ?", (image_url, user_id))
+    execute_db("UPDATE Users SET ProfileImage = %s WHERE UserID = %s", (image_url, user_id))
 
     return jsonify({
         'success': True,
@@ -246,12 +252,12 @@ def change_password():
     if current_password == new_password:
         return jsonify({'success': False, 'message': 'New password cannot be the same as your current password.'}), 400
 
-    user = query_db("SELECT UserID, PasswordHash FROM dbo.Users WHERE UserID = ?", (request.current_user['user_id'],), one=True)
+    user = query_db("SELECT UserID, PasswordHash FROM Users WHERE UserID = %s", (request.current_user['user_id'],), one=True)
     if not user or not verify_password(current_password, user['PasswordHash']):
         return jsonify({'success': False, 'message': 'Current password does not match our records.'}), 400
 
     new_hash = hash_password(new_password)
-    execute_db("UPDATE dbo.Users SET PasswordHash = ? WHERE UserID = ?", (new_hash, request.current_user['user_id']))
+    execute_db("UPDATE Users SET PasswordHash = %s WHERE UserID = %s", (new_hash, request.current_user['user_id']))
 
     return jsonify({'success': True, 'message': 'Password updated successfully.'})
 
@@ -266,7 +272,7 @@ def update_profile():
     - new_password (optional, min 6 chars)
     """
     user_id = request.current_user['user_id']
-    user = query_db("SELECT * FROM dbo.Users WHERE UserID = ?", (user_id,), one=True)
+    user = query_db("SELECT * FROM Users WHERE UserID = %s", (user_id,), one=True)
     if not user:
         return jsonify({'success': False, 'message': 'User account not found.'}), 404
 
@@ -299,18 +305,18 @@ def update_profile():
             return jsonify({'success': False, 'message': 'New password must be at least 6 characters long.'}), 400
         new_pwd_hash = hash_password(new_password)
         execute_db("""
-            UPDATE dbo.Users 
-            SET FullName = ?, Phone = ?, ProfileImage = ?, PasswordHash = ?
-            WHERE UserID = ?
+            UPDATE Users 
+            SET FullName = %s, Phone = %s, ProfileImage = %s, PasswordHash = %s
+            WHERE UserID = %s
         """, (full_name, phone, profile_image, new_pwd_hash, user_id))
     else:
         execute_db("""
-            UPDATE dbo.Users 
-            SET FullName = ?, Phone = ?, ProfileImage = ?
-            WHERE UserID = ?
+            UPDATE Users 
+            SET FullName = %s, Phone = %s, ProfileImage = %s
+            WHERE UserID = %s
         """, (full_name, phone, profile_image, user_id))
 
-    updated_user = query_db("SELECT UserID, FullName, CollegeEmail, Role, Department, Course, Phone, ProfileImage FROM dbo.Users WHERE UserID = ?", (user_id,), one=True)
+    updated_user = query_db("SELECT UserID, FullName, CollegeEmail, Role, Department, Course, Phone, ProfileImage FROM Users WHERE UserID = %s", (user_id,), one=True)
     
     user_dict = {
         'id': updated_user['UserID'],
